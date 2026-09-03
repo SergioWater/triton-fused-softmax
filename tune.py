@@ -1,16 +1,16 @@
 """
 tune.py – Autotuned Triton softmax kernel with @triton.autotune.
 
-Searches over a grid of (BLOCK_SIZE, num_warps, num_stages) configurations,
-compares the best-tuned variant against the baseline kernel from kernel.py,
-and writes results/tuned_benchmark.csv.
+Searches over a grid of (num_warps, num_stages) configurations, compares the
+best-tuned variant against the baseline kernel from kernel.py, and writes
+results/tuned_benchmark.csv. BLOCK_SIZE is always the next power of two at
+least as large as n_cols so every input column is processed.
 
 Autotuning grid
 ---------------
-BLOCK_SIZE in {1024, 2048, 4096}
 num_warps  in {2, 4, 8}
 num_stages in {1, 2, 3}
-→ 27 configurations total, keyed on n_cols.
+→ 9 configurations total, keyed on n_cols.
 
 Usage
 -----
@@ -42,8 +42,7 @@ from kernel import DEVICE, NUM_SM, NUM_REGS, SIZE_SMEM, WARP_SIZE, is_hip, is_cd
 # ---------------------------------------------------------------------------
 
 configs = [
-    triton.Config({"BLOCK_SIZE": bs}, num_warps=w, num_stages=s)
-    for bs in [1024, 2048, 4096]
+    triton.Config({"PIPELINE_STAGES": s}, num_warps=w, num_stages=s)
     for w in [2, 4, 8]
     for s in [1, 2, 3]
 ]
@@ -59,17 +58,19 @@ def softmax_kernel_tuned(
     n_rows,
     n_cols,
     BLOCK_SIZE: tl.constexpr,
-    num_stages: tl.constexpr,
+    PIPELINE_STAGES: tl.constexpr,
 ):
     """Autotuned row-wise softmax kernel.
 
     Identical logic to the baseline ``softmax_kernel`` in kernel.py; the
-    autotuner selects the best BLOCK_SIZE / num_warps / num_stages combination
-    for each unique n_cols value.
+    launcher selects a correctness-preserving BLOCK_SIZE while the autotuner
+    selects num_warps and num_stages for each unique n_cols value.
     """
     row_start = tl.program_id(0)
     row_step = tl.num_programs(0)
-    for row_idx in tl.range(row_start, n_rows, row_step, num_stages=num_stages):
+    for row_idx in tl.range(
+        row_start, n_rows, row_step, num_stages=PIPELINE_STAGES
+    ):
         row_start_ptr = input_ptr + row_idx * input_row_stride
         col_offsets = tl.arange(0, BLOCK_SIZE)
         input_ptrs = row_start_ptr + col_offsets
@@ -92,9 +93,9 @@ def softmax_kernel_tuned(
 def softmax_tuned(x: torch.Tensor) -> torch.Tensor:
     """Launch the autotuned Triton softmax kernel on a 2-D float32 tensor.
 
-    The autotuner handles BLOCK_SIZE, num_warps, and num_stages selection.
-    The launch grid still uses the occupancy-based persistent-program count
-    derived from NUM_SM.
+    BLOCK_SIZE is the next power of two greater than or equal to n_cols. The
+    autotuner selects num_warps and num_stages. The launch grid uses a
+    conservative persistent-program count derived from NUM_SM.
 
     Parameters
     ----------
@@ -108,12 +109,19 @@ def softmax_tuned(x: torch.Tensor) -> torch.Tensor:
     """
     n_rows, n_cols = x.shape
     y = torch.empty_like(x)
+    block_size = triton.next_power_of_2(n_cols)
 
     # Use a conservative fixed grid; the autotuner will find the best config
     num_programs = min(NUM_SM * 4, n_rows)
 
     softmax_kernel_tuned[(num_programs, 1, 1)](
-        y, x, x.stride(0), y.stride(0), n_rows, n_cols
+        y,
+        x,
+        x.stride(0),
+        y.stride(0),
+        n_rows,
+        n_cols,
+        BLOCK_SIZE=block_size,
     )
     return y
 
@@ -133,6 +141,7 @@ TUNE_SHAPES: List[Tuple[int, int]] = [
     (1024, 4096),
     (2048, 4096),
     (8192, 4096),
+    (16384, 4096),
 ]
 
 VRAM_LIMIT_BYTES = 8 * 1024**3
@@ -152,9 +161,9 @@ def _get_best_config(n_cols: int) -> dict:
     try:
         best = softmax_kernel_tuned.best_config
         return {
-            "best_block": best.kwargs.get("BLOCK_SIZE", "?"),
+            "best_block": triton.next_power_of_2(n_cols),
             "best_warps": best.num_warps,
-            "best_stages": best.num_stages,
+            "best_stages": best.kwargs.get("PIPELINE_STAGES", best.num_stages),
         }
     except Exception:
         return {"best_block": "?", "best_warps": "?", "best_stages": "?"}
@@ -167,7 +176,8 @@ def _get_best_config(n_cols: int) -> dict:
 
 def main() -> None:
     print(f"\nRunning autotuning benchmark on {DEVICE} ...")
-    print(f"Grid: BLOCK_SIZE in {{1024,2048,4096}}, num_warps in {{2,4,8}}, num_stages in {{1,2,3}}")
+    print("BLOCK_SIZE: next_power_of_2(n_cols)")
+    print("Grid: num_warps in {2,4,8}, num_stages in {1,2,3}")
     print(f"Total configs per shape: {len(configs)}\n")
 
     results = []
@@ -181,6 +191,15 @@ def main() -> None:
         print(f"  Tuning {m:>6}x{n:<6} ...", end=" ", flush=True)
         try:
             x = torch.randn(m, n, device=DEVICE, dtype=torch.float32)
+
+            # Never benchmark a configuration before validating its output.
+            y_tuned = softmax_tuned(x)
+            y_torch = torch.softmax(x, dim=1)
+            max_diff = (y_tuned - y_torch).abs().max().item()
+            if not torch.allclose(y_tuned, y_torch, atol=1e-5, rtol=0):
+                raise AssertionError(
+                    f"correctness check failed: max difference {max_diff:.2e}"
+                )
 
             # Tuned kernel (autotuner runs on first call, then caches)
             torch.cuda.synchronize()

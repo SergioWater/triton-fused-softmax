@@ -1,197 +1,156 @@
 # Triton Fused Softmax
 
-A hand-written, bandwidth-optimised row-wise softmax kernel in [Triton](https://triton-lang.org/), benchmarked against PyTorch's `torch.softmax` and a naive multi-pass reference on an NVIDIA RTX 3070 Ti.
+A row-wise fused softmax kernel in Triton, with correctness tests, PyTorch and
+naive baselines, autotuning, and an Nsight profiling workflow.
 
----
+The kernel and launcher begin from Triton's official fused-softmax tutorial.
+This repository extends that baseline with multi-shape validation, benchmark
+automation, a correctness-preserving tuning path, result plotting, and
+profiling scripts. See [Attribution](#attribution).
 
-## Hardware / Software
+## What the project demonstrates
 
-| Component | Version / Spec |
+Softmax is a useful example of kernel fusion. A naive implementation launches
+separate kernels for max, subtraction, exponentiation, sum, and division,
+materializing intermediate values in device memory. A fused implementation
+keeps a row's intermediate values on chip and writes only the final output.
+
+Under that simplified traffic model, fusion reduces element-wise DRAM traffic
+from roughly eight matrix-sized reads/writes to two: about a 4x theoretical
+reduction. That is a data-movement estimate, not a claim of 4x speedup over
+PyTorch, whose implementation is already optimized.
+
+The implementation includes:
+
+- masked loads and stores for non-power-of-two widths;
+- a persistent-program launch grid based on device occupancy;
+- correctness checks against `torch.softmax` across seven shapes;
+- benchmarks against PyTorch and an intentionally naive multi-pass baseline;
+- autotuning of `num_warps` and pipeline stages; and
+- Nsight Systems and Nsight Compute scripts.
+
+## Correctness invariant
+
+`BLOCK_SIZE` must be at least `n_cols`. Both launchers therefore use:
+
+```python
+BLOCK_SIZE = triton.next_power_of_2(n_cols)
+```
+
+The tuned kernel never searches smaller block sizes. It tunes execution
+parameters only, and `tune.py` validates each selected configuration against
+PyTorch before recording a timing. This matters for widths such as 8,192,
+12,288, and 12,800, where a smaller block would silently leave columns
+unprocessed.
+
+## Repository layout
+
+| Path | Purpose |
 |---|---|
-| GPU | NVIDIA RTX 3070 Ti (GA104, Ampere, CC 8.6) |
-| Streaming Multiprocessors | 48 |
-| VRAM | 8 GB GDDR6X |
-| Peak DRAM Bandwidth | 608 GB/s |
-| CUDA | 12.x |
-| PyTorch | >= 2.11 |
-| Triton | >= 3.6 |
-| Python | 3.12 |
-| OS | WSL2 (Ubuntu) on Windows |
+| `kernel.py` | Baseline fused kernel and occupancy-aware launcher |
+| `tests/test_correctness.py` | Baseline and tuned comparisons with PyTorch |
+| `bench.py` | Triton, PyTorch, and naive multi-shape benchmark |
+| `tune.py` | Nine-config warp/stage tuning sweep |
+| `plot.py` | Charts generated from benchmark CSV files |
+| `profile/run_profile.sh` | Nsight Systems and Compute commands |
+| `profile/nsight_notes.md` | Template for recording profiling evidence |
 
----
+Generated benchmark files and profiler reports are ignored by Git so results
+cannot be mistaken for portable measurements.
 
-## Why Fused Softmax is Faster
+## Environment
 
-Softmax is a memory-bound operation on large matrices.  The naive PyTorch implementation issues **five separate kernel passes**:
+The project was developed for an NVIDIA RTX 3070 Ti under WSL2/Ubuntu with
+Python 3.12, CUDA 12.x, PyTorch, and Triton. Exact performance depends on the
+GPU, clocks, software versions, and background load.
 
-```
-max(X)          → read MN + write M
-X - max         → read MN + M + write MN
-exp(X - max)    → read MN + write MN
-sum(exp)        → read MN + write M
-exp / sum       → read MN + M + write MN
-─────────────────────────────────────
-Total           → read 5MN + 2M, write 3MN + 2M
-```
-
-The fused Triton kernel reads each row **once** into registers and writes it back **once**:
-
-```
-Total           → read MN, write MN
-```
-
-For a 4096 × 4096 float32 matrix that is a **~4× reduction in memory traffic**, which translates directly into lower latency and higher GB/s utilisation on the RTX 3070 Ti's 608 GB/s memory bus.
-
-The kernel uses:
-- **Persistent programs** — each GPU program iterates over multiple rows, reducing kernel launch overhead.
-- **Software pipelining** (`num_stages`) — overlaps memory loads for the next row with arithmetic for the current row.
-- **Occupancy-based grid sizing** — number of programs derived from register and shared-memory usage.
-
-Reference: [Triton fused softmax tutorial](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html)
-
----
-
-## Repository Structure
-
-```
-triton-fused-softmax/
-├── kernel.py                    # Triton kernel + softmax launcher (single source of truth)
-├── bench.py                     # Benchmark: Triton vs Torch vs Naive across shapes
-├── tune.py                      # Autotune search over BLOCK_SIZE / num_warps / num_stages
-├── plot.py                      # Generate throughput.png and speedup.png from CSV
-├── requirements.txt             # Python dependencies
-├── .gitignore
-├── tests/
-│   └── test_correctness.py      # Correctness tests vs torch.softmax (7 shapes)
-├── profile/
-│   ├── run_profile.sh           # nsys + ncu profiling script
-│   └── nsight_notes.md          # Template for recording Nsight observations
-└── results/
-    ├── benchmark.csv            # Generated by bench.py
-    ├── tuned_benchmark.csv      # Generated by tune.py
-    ├── throughput.png           # Generated by plot.py
-    └── speedup.png              # Generated by plot.py
-```
-
----
-
-## How to Run
+Install dependencies in a clean environment:
 
 ```bash
-# 1. Activate the environment
-conda activate triton_gpu
-
-# 2. Correctness tests (compiles the kernel on first run)
-python tests/test_correctness.py
-
-# 3. Full benchmark – writes results/benchmark.csv and prints a table
-python bench.py
-
-# 4. Autotuning – writes results/tuned_benchmark.csv
-python tune.py
-
-# 5. Generate plots – writes results/throughput.png and results/speedup.png
-python plot.py
-
-# 6. Nsight Systems + Compute profiling (requires nsys and ncu on PATH)
-bash profile/run_profile.sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-For a quick single-shape run (used internally by the profiling script):
+Triton requires a supported GPU environment. Verify that PyTorch can see CUDA
+before running the project:
+
+```bash
+python -c "import torch; print(torch.cuda.get_device_name()); print(torch.cuda.is_available())"
+```
+
+## Run and reproduce
+
+Run correctness checks first:
+
+```bash
+python tests/test_correctness.py
+```
+
+Then run the baseline benchmark and autotuning sweep:
+
+```bash
+python bench.py
+python tune.py
+python plot.py
+```
+
+For one shape:
 
 ```bash
 python bench.py --single-shape 4096 4096
 ```
 
----
+For profiler captures, with `nsys` and `ncu` available on `PATH`:
 
-## Results
+```bash
+bash profile/run_profile.sh
+```
 
-> **Note:** Run `python bench.py` on your hardware and paste the printed table here.
+## Benchmark methodology
 
------------------------------------------------------------------------------------------------------------------
-       Shape |  Triton ms |  Torch ms |  Naive ms | Triton GB/s | Torch GB/s | Naive GB/s |  vs Torch |  vs Naive
------------------------------------------------------------------------------------------------------------------
-    4096x256 |     0.0347 |    0.0195 |    0.0768 |       241.6 |      431.2 |      109.2 |     0.56x |     2.21x
-    4096x512 |     0.0389 |    0.0338 |    0.1412 |       431.2 |      496.5 |      118.8 |     0.87x |     3.63x
-   4096x1024 |     0.0676 |    0.0655 |    0.2642 |       496.5 |      512.0 |      127.0 |     0.97x |     3.91x
-   4096x2048 |     0.1299 |    0.1802 |    0.5064 |       516.8 |      372.4 |      132.5 |     1.39x |     3.90x
-   4096x4096 |     0.2540 |    0.2591 |    1.2790 |       528.5 |      518.1 |      104.9 |     1.02x |     5.04x
-   4096x8192 |     0.5038 |    0.5023 |    3.0152 |       532.8 |      534.4 |       89.0 |     1.00x |     5.99x
-  4096x12288 |     0.8888 |    0.7690 |    4.3167 |       453.0 |      523.6 |       93.3 |     0.86x |     4.86x
-   1024x4096 |     0.0666 |    0.0696 |    0.2591 |       504.1 |      481.9 |      129.5 |     1.05x |     3.89x
-   2048x4096 |     0.1290 |    0.1331 |    0.5038 |       520.1 |      504.1 |      133.2 |     1.03x |     3.90x
-   8192x4096 |     0.5048 |    0.5159 |    3.1217 |       531.7 |      520.3 |       86.0 |     1.02x |     6.18x
-  16384x4096 |     1.0096 |    1.2724 |    4.9891 |       531.8 |      421.9 |      107.6 |     1.26x |     4.94x
------------------------------------------------------------------------------------------------------------------
+`bench.py` uses Triton's benchmark helper after warmup and reports median
+latency. Effective bandwidth counts one float32 read and one float32 write:
 
-Bandwidth ceiling: 608 GB/s (RTX 3070 Ti).  Any reading above 700 GB/s indicates a measurement artefact.
+```text
+effective GB/s = 2 * rows * columns * 4 bytes / elapsed time
+```
 
----
+This is a useful comparison metric, not a measurement of every physical byte
+transferred by the hardware. Compare implementations on the same machine and
+software stack, record the full environment, and rerun correctness tests after
+any kernel or tuning change.
 
-## Charts
+## Results status
 
-After running `python plot.py`:
+Previously documented autotuning results were produced with configurations
+whose `BLOCK_SIZE` could be smaller than `n_cols`. Those timings did not
+represent a complete softmax for wide inputs and have been removed. Corrected
+performance results should be published only after rerunning the revised
+correctness and benchmark workflow on the documented GPU.
 
-**Throughput vs n\_cols (rows=4096)**
+Nsight conclusions are also intentionally left unpublished until the metrics
+template in `profile/nsight_notes.md` is populated with an actual capture.
 
-![Throughput](results/throughput.png)
+## Limitations
 
-**Speedup vs PyTorch and Naive (all shapes)**
+- The current API accepts two-dimensional float32 CUDA tensors.
+- Results are hardware-specific and are not expected to transfer unchanged.
+- This is a focused kernel study, not a replacement for all production
+  `torch.softmax` shapes, data types, dimensions, or backward passes.
+- No performance number should be treated as current unless its raw CSV,
+  environment, and passing correctness run are included.
 
-![Speedup](results/speedup.png)
+## Attribution
 
----
+The core kernel structure, occupancy calculation, and persistent-program
+launcher are adapted from the
+[official Triton fused-softmax tutorial](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html).
+The repository's testing, benchmark orchestration, tuning experiments, plots,
+and profiling workflow are project extensions around that educational
+baseline.
 
-## Nsight Observations
+Additional references:
 
-See [profile/nsight_notes.md](profile/nsight_notes.md) for the metrics template.
-
-After running `bash profile/run_profile.sh`, fill in the table with values from
-`profile/reports/softmax_metrics.csv` and the Nsight Compute GUI.
-
----
-
-## Tuning Log
-
-> **Note:** Run `python tune.py` and paste the summary table here.
-
-Autotuning searches 27 configurations per shape:
-- `BLOCK_SIZE` ∈ {1024, 2048, 4096}
-- `num_warps` ∈ {2, 4, 8}
-- `num_stages` ∈ {1, 2, 3}
-
-================================================================================
-       Shape | Tuned GB/s | Best Block | Warps | Stages |  Speedup
---------------------------------------------------------------------------------
-    4096x256 |      372.4 |       1024 |     4 |      3 |    1.41x
-    4096x512 |      468.1 |       1024 |     4 |      1 |    1.09x
-   4096x1024 |      504.1 |       1024 |     4 |      3 |    1.01x
-   4096x2048 |     1008.2 |       1024 |     2 |      3 |    1.94x
-   4096x4096 |     1956.3 |       1024 |     2 |      3 |    3.72x
-   4096x8192 |     3971.9 |       1024 |     2 |      3 |    7.47x
-  4096x12288 |     5957.8 |       1024 |     4 |      3 |   12.87x
-   1024x4096 |     1724.6 |       1024 |     2 |      3 |    3.42x
-   2048x4096 |     1820.4 |       1024 |     2 |      3 |    3.50x
-   8192x4096 |     2032.1 |       1024 |     2 |      3 |    3.83x
-================================================================================
-
-## What I Learned
-
-- **Softmax is almost entirely bandwidth-bound on the RTX 3070 Ti.** The kernel executes only a handful of floating-point operations per element (max, subtract, exp, sum, divide), but must read and write the full matrix to DRAM. Once bandwidth utilisation exceeds ~85 % of the 608 GB/s peak, there is little room to improve throughput with arithmetic optimisations.
-
-- **Fusing eliminates intermediate writes.** The naive PyTorch implementation materialises three intermediate tensors (shifted input, numerator, denominator). Each round-trip through DRAM roughly halves performance. A single-pass fused kernel cuts data-movement by ~4×.
-
-- **Software pipelining (`num_stages`) matters for latency hiding.** Increasing `num_stages` from 1 to 2–3 lets the hardware overlap the DRAM load of the next row with the arithmetic of the current row. The effect is most visible at small column counts where the arithmetic latency is not fully hidden by warp-level parallelism.
-
-- **Occupancy has diminishing returns past a threshold.** For wide rows (n\_cols ≥ 4096), a single warp block saturates the memory bus and extra occupancy provides no measurable benefit. For narrow rows (n\_cols = 256), higher occupancy from fewer registers per thread meaningfully improves throughput by keeping more rows in flight.
-
-- **Autotuning is worth the compile time.** A grid of 27 configurations per shape, evaluated once by `@triton.autotune`, finds per-shape optimal `(BLOCK_SIZE, num_warps, num_stages)` tuples that outperform the heuristic defaults — particularly at edge cases like 12288-wide rows where the next-power-of-two (16384) wastes 25 % of the SRAM budget.
-
----
-
-## References
-
-- Triton fused softmax tutorial: https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html
-- NVIDIA Ampere GA104 Architecture Whitepaper
-- Nsight Compute User Guide: https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html
+- [Triton language documentation](https://triton-lang.org/main/index.html)
+- [Nsight Compute documentation](https://docs.nvidia.com/nsight-compute/)

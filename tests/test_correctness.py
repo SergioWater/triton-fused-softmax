@@ -1,8 +1,8 @@
 """
 tests/test_correctness.py – Correctness tests for the Triton fused softmax.
 
-Compares the output of ``kernel.softmax`` against ``torch.softmax`` on a set
-of shapes chosen to exercise:
+Compares both the baseline and autotuned Triton kernels against
+``torch.softmax`` on a set of shapes chosen to exercise:
   - Non-power-of-two column counts (masking path)
   - Very small and very large shapes
   - Square shapes
@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import torch
 
 from kernel import DEVICE, softmax
+from tune import softmax_tuned
 
 # ---------------------------------------------------------------------------
 # Test shapes
@@ -66,15 +67,23 @@ def test_shape(shape: tuple[int, int], atol: float = ATOL) -> None:
     torch.manual_seed(0)
     x = torch.randn(m, n, device=DEVICE, dtype=torch.float32)
 
-    y_triton = softmax(x)
     y_torch = torch.softmax(x, dim=1)
 
-    max_diff = (y_triton - y_torch).abs().max().item()
+    for name, implementation in (
+        ("baseline", softmax),
+        ("autotuned", softmax_tuned),
+    ):
+        y_triton = implementation(x)
+        max_diff = (y_triton - y_torch).abs().max().item()
 
-    assert torch.allclose(y_triton, y_torch, atol=atol, rtol=0), (
-        f"FAIL shape={shape}: max |triton - torch| = {max_diff:.2e}  (atol={atol})"
-    )
-    print(f"PASS  shape={shape[0]:>6}x{shape[1]:<6}  max_diff={max_diff:.2e}")
+        assert torch.allclose(y_triton, y_torch, atol=atol, rtol=0), (
+            f"FAIL {name} shape={shape}: max |triton - torch| = "
+            f"{max_diff:.2e} (atol={atol})"
+        )
+        print(
+            f"PASS  {name:<9} shape={shape[0]:>6}x{shape[1]:<6}  "
+            f"max_diff={max_diff:.2e}"
+        )
 
 
 def main() -> None:
